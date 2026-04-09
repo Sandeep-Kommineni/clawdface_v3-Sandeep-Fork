@@ -1334,6 +1334,82 @@ function ActiveVoiceAssistantView({ onConnectButtonClicked }: { onConnectButtonC
   const [chatWidth, setChatWidth] = useState(450);
   const [isDragging, setIsDragging] = useState(false);
 
+  // ── Session phase tracks the UX stage for this connection ──────────────────
+  // "loading"  → agent is connecting/initializing (show animated orb)
+  // "ready"    → agent is listening for the FIRST time (show "start speaking" CTA)
+  // "active"   → agent has spoken at least once (normal visualizer UI)
+  // ─────────────────────────────────────────────────────────────────────────
+  const [sessionPhase, setSessionPhase] = useState<"loading" | "ready" | "active">("loading");
+
+  // ── "Phantom listening" detector ───────────────────────────────────────────
+  // After the user speaks, agentState goes: thinking → listening (←stays ~12s
+  // while trugen synthesizes) → speaking. During that 12s window the UI shows
+  // normal "listening" state and users think their message was ignored.
+  // isGeneratingResponse stays true from "thinking" until "speaking" fires,
+  // bridging the gap with a visible "Generating response..." indicator.
+  const [isGeneratingResponse, setIsGeneratingResponse] = useState(false);
+  const generatingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (agentState === "thinking") {
+      // User spoke — agent is now generating
+      setIsGeneratingResponse(true);
+      if (generatingTimerRef.current) clearTimeout(generatingTimerRef.current);
+    } else if (agentState === "speaking") {
+      // Avatar is playing — clear the generating indicator
+      setIsGeneratingResponse(false);
+      if (generatingTimerRef.current) clearTimeout(generatingTimerRef.current);
+    } else if (isGeneratingResponse && agentState === "listening") {
+      // Phantom listening: agent went thinking→listening but avatar hasn't played yet.
+      // Keep showing the indicator, but set a 25s safety timeout to clear it
+      // in case something goes wrong and "speaking" never fires.
+      if (!generatingTimerRef.current) {
+        generatingTimerRef.current = setTimeout(() => {
+          setIsGeneratingResponse(false);
+          generatingTimerRef.current = null;
+        }, 25_000);
+      }
+    }
+  }, [agentState, isGeneratingResponse]);
+
+  useEffect(() => {
+    return () => {
+      if (generatingTimerRef.current) clearTimeout(generatingTimerRef.current);
+    };
+  }, []);
+  // ───────────────────────────────────────────────────────────────────────────
+
+  useEffect(() => {
+    // Transition "loading" → "active" when the GREETING starts playing ("speaking")
+    // or when the user speaks before greeting finishes ("thinking").
+    // We deliberately do NOT transition on "listening" — the agent sends a greeting
+    // after the avatar is ready, and during the ~12s synthesis window agentState
+    // is "listening" but audio is being prepared. Transitioning here would show
+    // the "ready to speak" screen before the user hears anything, which is confusing.
+    if (sessionPhase === "loading" && (agentState === "speaking" || agentState === "thinking")) {
+      setSessionPhase("active");
+    }
+    // If user somehow ended up in "ready" (safety fallback), advance to active on any action
+    if (sessionPhase === "ready" && (agentState === "thinking" || agentState === "speaking")) {
+      setSessionPhase("active");
+    }
+  }, [agentState, sessionPhase]);
+
+  // Safety fallback: if the agent is in "listening" state but no greeting has played
+  // within 30s (e.g. greeting synthesis fails, or session runs with no greeting),
+  // show the "start speaking" CTA so the user isn't stuck on the loading screen.
+  const listeningTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (sessionPhase === "loading" && agentState === "listening") {
+      listeningTimeoutRef.current = setTimeout(() => setSessionPhase("ready"), 30_000);
+    } else {
+      if (listeningTimeoutRef.current) clearTimeout(listeningTimeoutRef.current);
+    }
+    return () => {
+      if (listeningTimeoutRef.current) clearTimeout(listeningTimeoutRef.current);
+    };
+  }, [sessionPhase, agentState]);
+
   const MIN_WIDTH = 300;
   const MAX_WIDTH = 800;
 
@@ -1356,6 +1432,129 @@ function ActiveVoiceAssistantView({ onConnectButtonClicked }: { onConnectButtonC
   if (agentState === "disconnected") return null;
 
   const isAgentInteractive = ["listening", "thinking", "speaking", "idle"].includes(agentState);
+  const isWarmingUp = ["connecting", "initializing"].includes(agentState);
+
+  const renderCenter = () => {
+    // 1. Still connecting / initializing
+    if (isWarmingUp || sessionPhase === "loading") {
+      return (
+        <motion.div
+          key="loading"
+          initial={{ opacity: 0, scale: 0.9 }}
+          animate={{ opacity: 1, scale: 1 }}
+          exit={{ opacity: 0, scale: 0.9 }}
+          className="flex flex-col items-center gap-5 text-center"
+        >
+          <AIGlowingOrb />
+          <div className="space-y-1">
+            <motion.p
+              animate={{ opacity: [0.5, 1, 0.5] }}
+              transition={{ duration: 2, repeat: Infinity }}
+              className="text-lg font-semibold text-white"
+            >
+              Your AI companion is connecting...
+            </motion.p>
+            <p className="text-sm text-neutral-600">Hang tight — almost ready</p>
+          </div>
+        </motion.div>
+      );
+    }
+
+    // 2. Agent is ready but user hasn't spoken yet — show "start speaking" CTA
+    if (sessionPhase === "ready" && agentState === "listening") {
+      return (
+        <motion.div
+          key="ready"
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -12 }}
+          transition={{ duration: 0.5, ease: "easeOut" }}
+          className="flex flex-col items-center gap-6 text-center"
+        >
+          {/* Pulsing microphone ring */}
+          <div className="relative flex items-center justify-center">
+            <motion.div
+              className="absolute w-32 h-32 rounded-full border border-[#00E3AA]/30 bg-[#00E3AA]/5"
+              animate={{ scale: [1, 1.25, 1], opacity: [0.6, 0.2, 0.6] }}
+              transition={{ duration: 2.5, repeat: Infinity, ease: "easeInOut" }}
+            />
+            <motion.div
+              className="absolute w-24 h-24 rounded-full border border-[#00E3AA]/40 bg-[#00E3AA]/10"
+              animate={{ scale: [1, 1.15, 1], opacity: [0.7, 0.3, 0.7] }}
+              transition={{ duration: 2.5, repeat: Infinity, ease: "easeInOut", delay: 0.3 }}
+            />
+            <div className="relative z-10 w-16 h-16 rounded-full bg-[#00E3AA]/15 border border-[#00E3AA]/50 flex items-center justify-center shadow-[0_0_24px_rgba(0,227,170,0.2)]">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#00E3AA" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                <line x1="12" x2="12" y1="19" y2="22"/>
+              </svg>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <motion.p
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={{ delay: 0.3 }}
+              className="text-xl font-bold text-white tracking-tight"
+            >
+              Your AI companion is ready
+            </motion.p>
+            <motion.p
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={{ delay: 0.5 }}
+              className="text-sm text-neutral-400"
+            >
+              Go ahead and start speaking
+            </motion.p>
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={{ delay: 0.8 }}
+              className="mt-4 px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 inline-block"
+            >
+              <p className="text-xs text-neutral-500 leading-relaxed max-w-[260px]">
+                ⏱ Each response takes <span className="text-neutral-300 font-medium">10–15 seconds</span> to generate.<br />
+                Speak naturally — the AI will always reply.
+              </p>
+            </motion.div>
+          </div>
+        </motion.div>
+      );
+    }
+
+    // 3. Active session — visualizer + phantom-listening indicator
+    if (isAgentInteractive) {
+      return (
+        <div className="flex flex-col items-center gap-4 w-full">
+          <AgentVisualizer />
+          <AnimatePresence>
+            {sessionPhase === "active" && isGeneratingResponse && agentState === "listening" && (
+              <motion.div
+                key="generating"
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.3 }}
+                className="flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white/5 border border-white/10"
+              >
+                <motion.span
+                  className="inline-block w-2 h-2 rounded-full bg-[#00E3AA]"
+                  animate={{ opacity: [1, 0.25, 1] }}
+                  transition={{ duration: 1.2, repeat: Infinity, ease: "easeInOut" }}
+                />
+                <span className="text-xs text-neutral-400 tracking-wide">Generating response...</span>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+      );
+    }
+
+    return null;
+  };
 
   return (
     <motion.div 
@@ -1366,8 +1565,9 @@ function ActiveVoiceAssistantView({ onConnectButtonClicked }: { onConnectButtonC
     >
       <main className="flex-1 h-full flex flex-col relative bg-[#000000]">
         <div className="flex-1 flex items-center justify-center p-12">
-          {/* Only render visualizer when truly interactive, to prevent premature waving */}
-          {isAgentInteractive && <AgentVisualizer />}
+          <AnimatePresence mode="wait">
+            {renderCenter()}
+          </AnimatePresence>
         </div>
         <div className="absolute bottom-12 left-0 right-0 flex justify-center">
           <ControlBar onConnectButtonClicked={onConnectButtonClicked} isChatVisible={isChatVisible} setIsChatVisible={setIsChatVisible} />
@@ -1434,7 +1634,7 @@ function SimpleVoiceAssistant({
   return (
     <div className="h-screen w-full bg-[#050505]">
       <AnimatePresence mode="wait">
-        {!["listening", "thinking", "speaking", "idle"].includes(agentState) ? (
+        {agentState === "disconnected" ? (
           <SessionConfigForm
             key="config"
             config={config}
@@ -1494,7 +1694,8 @@ function ControlBar(props: {
     setIsMicEnabled(enabled);
     await room.localParticipant.setMicrophoneEnabled(enabled);
   };
-  if (agentState === "disconnected" || agentState === "connecting") return null;
+  // Hide controls during ALL pre-interactive states
+  if (["disconnected", "connecting", "initializing"].includes(agentState)) return null;
   return (
     <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 20 }} transition={{ duration: 0.4, ease: [0.09, 1.04, 0.245, 1.055] }} className="flex items-center gap-4">
       <div className="control-pill">
@@ -1929,6 +2130,42 @@ function ConversationDetailView({
   );
 }
 
+// ─── Loading Phase Stages ─────────────────────────────────────────────────────
+const CONNECTION_STAGES = [
+  { label: "Establishing secure connection", sublabel: "Handshaking with LiveKit...", duration: 4000 },
+  { label: "Initializing AI model", sublabel: "Loading language model & context...", duration: 6000 },
+  { label: "Warming up avatar", sublabel: "Preparing video synthesis engine...", duration: 8000 },
+  { label: "Almost ready", sublabel: "Finalizing configuration...", duration: Infinity },
+];
+
+function useConnectionStages(isConnecting: boolean) {
+  const [stageIndex, setStageIndex] = useState(0);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (!isConnecting) {
+      setStageIndex(0);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      return;
+    }
+    setStageIndex(0);
+    let current = 0;
+    const schedule = () => {
+      const stage = CONNECTION_STAGES[current];
+      if (stage.duration === Infinity) return;
+      timerRef.current = setTimeout(() => {
+        current = Math.min(current + 1, CONNECTION_STAGES.length - 1);
+        setStageIndex(current);
+        schedule();
+      }, stage.duration);
+    };
+    schedule();
+    return () => { if (timerRef.current) clearTimeout(timerRef.current); };
+  }, [isConnecting]);
+
+  return CONNECTION_STAGES[stageIndex];
+}
+
 // ─── Direct Call Dashboard ───────────────────────────────────────────────────
 const AIGlowingOrb = () => {
   return (
@@ -1975,13 +2212,13 @@ function DirectCallDashboard({
   onBack: () => void;
   autoStart?: boolean;
 }) {
-  const { state: agentState, audioTrack, videoTrack } = useVoiceAssistant();
+  const { state: agentState } = useVoiceAssistant();
   const [isConnecting, setIsConnecting] = useState(autoStart || false);
   const selectedAvatar = AVATARS.find(a => a.id === config.avatarId) || AVATARS[0];
+  const currentStage = useConnectionStages(isConnecting);
 
   const handleStartCall = async () => {
     setIsConnecting(true);
-    // Remove hardcoded timeout, let connection state be purely dynamic
     try {
       onStartCall();
     } catch (e) {
@@ -1992,13 +2229,15 @@ function DirectCallDashboard({
 
   // Keep track of if we've successfully connected so we can detect a disconnection
   const hasConnectedRef = useRef(false);
+  // "initializing" is also a valid warm-up state — NOT disconnected
   const isAgentInteractive = ["listening", "thinking", "speaking", "idle"].includes(agentState);
+  const isWarmingUp = ["connecting", "initializing"].includes(agentState);
 
   useEffect(() => {
     if (isAgentInteractive) {
       hasConnectedRef.current = true;
     } else if (agentState === "disconnected" && hasConnectedRef.current) {
-      // If we were connected and then the agent disconnected, return to library
+      // Only go back to library when truly disconnected (not during initializing/connecting)
       onBack();
     }
   }, [agentState, isAgentInteractive, onBack]);
@@ -2027,44 +2266,84 @@ function DirectCallDashboard({
       className="flex flex-col items-center justify-center h-full p-6 text-center"
     >
       <div className="w-full max-w-2xl p-12 relative flex flex-col items-center justify-center">
-        {/* Removed box background and border for a seamless dark theme integration */}
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-96 h-96 bg-[#00E3AA]/5 rounded-full blur-[100px] pointer-events-none" />
-        
-        {/* Back button intentionally removed during connecting state */}
 
         <div className="relative mb-10 min-h-[300px] flex flex-col items-center justify-center">
           {isConnecting ? (
             <div className="flex flex-col items-center justify-center py-10">
               <AIGlowingOrb />
-              <motion.h2 
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                transition={{ duration: 0.5 }}
-                className="text-2xl font-bold text-white mt-4 tracking-wide flex items-center"
-              >
-                Connecting to bot
-                <motion.span
-                  className="inline-block"
-                  animate={{ opacity: [0, 1, 0] }}
-                  transition={{ duration: 1.5, repeat: Infinity, times: [0, 0.5, 1] }}
+              {/* Stage-based status message */}
+              <AnimatePresence mode="wait">
+                <motion.div
+                  key={currentStage.label}
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -10 }}
+                  transition={{ duration: 0.4 }}
+                  className="flex flex-col items-center gap-1"
                 >
-                  .
-                </motion.span>
-                <motion.span
-                  className="inline-block"
-                  animate={{ opacity: [0, 1, 0] }}
-                  transition={{ duration: 1.5, repeat: Infinity, times: [0, 0.5, 1], delay: 0.2 }}
-                >
-                  .
-                </motion.span>
-                <motion.span
-                  className="inline-block"
-                  animate={{ opacity: [0, 1, 0] }}
-                  transition={{ duration: 1.5, repeat: Infinity, times: [0, 0.5, 1], delay: 0.4 }}
-                >
-                  .
-                </motion.span>
-              </motion.h2>
+                  <h2 className="text-xl font-bold text-white tracking-wide flex items-center gap-2">
+                    <motion.span
+                      animate={{ opacity: [0.4, 1, 0.4] }}
+                      transition={{ duration: 2, repeat: Infinity }}
+                    >
+                      {currentStage.label}
+                    </motion.span>
+                    <span className="flex gap-0.5">
+                      {[0, 0.3, 0.6].map((delay, i) => (
+                        <motion.span
+                          key={i}
+                          className="inline-block w-1.5 h-1.5 rounded-full bg-[#00E3AA]"
+                          animate={{ scale: [1, 1.6, 1], opacity: [0.4, 1, 0.4] }}
+                          transition={{ duration: 1, repeat: Infinity, delay }}
+                        />
+                      ))}
+                    </span>
+                  </h2>
+                  <p className="text-sm text-neutral-500 mt-1">{currentStage.sublabel}</p>
+                </motion.div>
+              </AnimatePresence>
+
+              {/* Progress steps */}
+              <div className="mt-8 flex items-center gap-3">
+                {CONNECTION_STAGES.slice(0, -1).map((stage, idx) => {
+                  const stageIdx = CONNECTION_STAGES.indexOf(currentStage);
+                  const done = idx < stageIdx;
+                  const active = idx === stageIdx;
+                  return (
+                    <div key={idx} className="flex items-center gap-3">
+                      <div className={`flex items-center justify-center w-7 h-7 rounded-full border-2 transition-all duration-500 ${
+                        done ? "bg-[#00E3AA] border-[#00E3AA] text-black" :
+                        active ? "border-[#00E3AA] bg-[#00E3AA]/10" :
+                        "border-white/10 bg-white/5"
+                      }`}>
+                        {done ? (
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="20 6 9 17 4 12"/>
+                          </svg>
+                        ) : (
+                          <motion.div
+                            className={`w-2 h-2 rounded-full ${
+                              active ? "bg-[#00E3AA]" : "bg-white/20"
+                            }`}
+                            animate={active ? { scale: [1, 1.4, 1] } : {}}
+                            transition={{ duration: 1, repeat: Infinity }}
+                          />
+                        )}
+                      </div>
+                      {idx < CONNECTION_STAGES.length - 2 && (
+                        <div className={`h-px w-6 transition-all duration-500 ${
+                          done ? "bg-[#00E3AA]" : "bg-white/10"
+                        }`} />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <p className="mt-6 text-xs text-neutral-600 max-w-xs">
+                AI avatars take a moment to warm up — thank you for your patience!
+              </p>
             </div>
           ) : (
             <>
@@ -2077,7 +2356,6 @@ function DirectCallDashboard({
                     className="object-cover transition-all"
                   />
                 </div>
-                {/* Status indicator */}
                 <div className="absolute bottom-4 right-4 w-6 h-6 rounded-full bg-[#00E3AA] border-4 border-[#0A0A0A] shadow-lg animate-pulse" />
               </div>
             </>

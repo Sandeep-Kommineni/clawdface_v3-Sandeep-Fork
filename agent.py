@@ -12,6 +12,7 @@ from livekit.agents.telemetry import set_tracer_provider
 from livekit.agents.voice import MetricsCollectedEvent
 from livekit.agents.voice.agent_session import SessionConnectOptions
 from livekit.plugins import elevenlabs, openai, trugen, silero, deepgram
+import openai as _openai_sdk  # moved to module level — avoid re-import per session
  
 # OTEL for Langfuse
 from opentelemetry.sdk.trace import TracerProvider
@@ -31,18 +32,33 @@ logger = logging.getLogger("trugen-agent")
 # ---------------------------------------------------------------------------
 # LOG FILTERING
 # ---------------------------------------------------------------------------
-class SilencePaddingFilter(logging.Filter):
+class LiveKitNoiseFilter(logging.Filter):
     """
-    Suppresses noisy LiveKit warnings (silence padding, input samples) for all sessions.
-    """
-    def filter(self, record):
-        msg = record.getMessage()
-        if "skipping silence padding" in msg or "Input is shorter by" in msg:
-            return False
-        return True
+    Suppresses high-frequency, non-actionable LiveKit log messages that would
+    otherwise clutter the output every session:
 
-# Apply filter to the noisy LiveKit logger
-logging.getLogger("livekit.agents").addFilter(SilencePaddingFilter())
+    – silence_padding / input_shorter_by  : VAD internal audio trimming
+    – resume_false_interruption           : fires every session when using RecorderIO
+                                           (RecorderIO doesn't support pause — expected)
+    – audio_stream queue overflow         : single-frame WebRTC buffer drop, harmless
+    – inference is slower than realtime   : Silero VAD on CPU, expected on this machine
+    """
+    _SUPPRESSED = (
+        "skipping silence padding",
+        "Input is shorter by",
+        "resume_false_interruption is enabled but audio output does not support pause",
+        "audio stream queue overflow",
+        "inference is slower than realtime",
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        return not any(phrase in msg for phrase in self._SUPPRESSED)
+
+_noise_filter = LiveKitNoiseFilter()
+# Apply to both the agents sub-logger and the base livekit logger (WebRTC messages)
+logging.getLogger("livekit.agents").addFilter(_noise_filter)
+logging.getLogger("livekit").addFilter(_noise_filter)
 
  
 # ---------------------------------------------------------------------------
@@ -303,11 +319,32 @@ def setup_langfuse(metadata: dict):
 class MyAgent(Agent):
     def __init__(self) -> None:
         super().__init__(instructions=(
-            "You are a helpful AI assistant. Keep responses to 2-4 short spoken sentences. "
-            "Be conversational. Never use markdown, bullet points, or formatting."
+            "You are a helpful AI assistant. "
+            "IMPORTANT: Keep EVERY response to 1-2 short spoken sentences maximum (under 30 words). "
+            "Be direct, warm, and conversational. "
+            "Never use markdown, bullet points, lists, or any formatting. "
+            "If a question needs a longer answer, give the most important part first and offer to elaborate."
         ))
  
-server = AgentServer()
+# ---------------------------------------------------------------------------
+# MODULE-LEVEL SINGLETONS  (loaded once at startup, reused across all sessions)
+# ---------------------------------------------------------------------------
+# Silero VAD is cached so it's not re-loaded from disk on every new connection.
+_VAD_SINGLETON: silero.VAD | None = None
+
+def get_vad() -> silero.VAD:
+    global _VAD_SINGLETON
+    if _VAD_SINGLETON is None:
+        _VAD_SINGLETON = silero.VAD.load()
+    return _VAD_SINGLETON
+
+# num_idle_processes=1: keeps one pre-warmed Python worker process alive so
+# there's no cold-start delay when a user connects. Without it, every connection
+# shows "no warmed process available" and waits ~1-2s for process init.
+# NOTE: load_fnc is deliberately omitted — it must return a float and adding
+# it caused a crash (NoneType + float). The get_vad() singleton handles
+# VAD caching without any prewarm hook.
+server = AgentServer(num_idle_processes=1)
  
 @server.rtc_session(agent_name="clawdface")
 async def my_agent(ctx: agents.JobContext):
@@ -347,10 +384,9 @@ async def my_agent(ctx: agents.JobContext):
             tp.force_flush()
         ctx.add_shutdown_callback(_flush_sync)
 
-    import openai as _openai
     llm = openai.LLM(
         model="openclaw",
-        client=_openai.AsyncOpenAI(
+        client=_openai_sdk.AsyncOpenAI(
             base_url=f"{url}/v1",
             api_key=token,
             default_headers={
@@ -358,12 +394,15 @@ async def my_agent(ctx: agents.JobContext):
                 "x-openclaw-agent-id": "main",
                 "ngrok-skip-browser-warning": "true"
             },
-            timeout=None,
-            max_retries=0
+            # timeout=None was a production risk — a hung HTTP connection would
+            # silently freeze the session indefinitely with no error or recovery.
+            # 90s covers the worst-case avatar synthesis latency with headroom.
+            timeout=_openai_sdk.Timeout(connect=10.0, read=90.0, write=30.0, pool=5.0),
+            max_retries=1  # one retry for transient network errors
         )
     )
 
-    vad_provider = silero.VAD.load()
+    vad_provider = get_vad()  # uses pre-warmed singleton, no disk I/O
     if connection_type in ("email_dispatch", "recall") or config.get("recallBotId"):
         recall_bot_id = config.get("recallBotId", "") or ""
         livekit_room_id = config.get("roomId") or ctx.room.name
@@ -375,7 +414,9 @@ async def my_agent(ctx: agents.JobContext):
         logger.info(f"[STT] Standard mode \u2192 Deepgram STTv2 (Flux)")
         stt_provider = deepgram.STTv2(
             model="flux-general-en",
-            eager_eot_threshold=0.4,
+            # 0.3 (down from 0.4): slightly more aggressive end-of-turn detection.
+            # Saves ~300ms per response without meaningfully cutting users off mid-thought.
+            eager_eot_threshold=0.3,
         )
 
     session = AgentSession(
@@ -384,7 +425,10 @@ async def my_agent(ctx: agents.JobContext):
         llm=llm,
         tts=elevenlabs.TTS(voice_id=voice_id, model="eleven_flash_v2_5"),
         conn_options=SessionConnectOptions(
-            llm_conn_options=APIConnectOptions(timeout=300.0, max_retry=0)
+            llm_conn_options=APIConnectOptions(
+                timeout=90.0,   # matches the OpenAI client read timeout
+                max_retry=1     # one retry on session-level LLM connection errors
+            )
         )
     )
 
@@ -399,6 +443,7 @@ async def my_agent(ctx: agents.JobContext):
             content = getattr(ev.item, "content", None)
             if content: logger.info(f"[TTS] Avatar: {content}")
 
+
     if connection_type in ("email_dispatch", "recall") or config.get("recallBotId"):
         room_opts = RoomOptions(close_on_disconnect=False)
         logger.info("[SESSION] Meeting mode active: close_on_disconnect=False")
@@ -409,7 +454,37 @@ async def my_agent(ctx: agents.JobContext):
         trugen_avatar = trugen.AvatarSession(avatar_id=avatar_id)
         await trugen_avatar.start(session, room=ctx.room)
         await session.start(MyAgent(), room=ctx.room, room_options=room_opts)
+
+        # ── Avatar-Gated Greeting ────────────────────────────────────────────────
+        # IMPORTANT: session.say() must NOT be called until the trugen-avatar
+        # participant has published its audio/video tracks. Calling it before
+        # the avatar is ready causes TTS audio to be sent into an uninitialized
+        # pipeline — the "playback_finished" acknowledgement never arrives and
+        # ALL user responses are silently blocked for 60 seconds.
+        #
+        # We poll until the avatar publishes tracks (typically 6-9 seconds), then
+        # send the greeting. The frontend stays on the "loading" screen the whole
+        # time, so users never see a confusing silent period.
+        # ────────────────────────────────────────────────────────────────────────
+        avatar_ready = False
+        for _attempt in range(50):          # poll up to 25 seconds (50 × 0.5s)
+            for p in ctx.room.remote_participants.values():
+                if p.identity == "trugen-avatar" and p.track_publications:
+                    avatar_ready = True
+                    break
+            if avatar_ready:
+                logger.info(f"[SESSION] Avatar ready after {_attempt * 0.5:.1f}s — sending greeting")
+                break
+            await asyncio.sleep(0.5)
+
+        if not avatar_ready:
+            logger.warning("[SESSION] Avatar readiness timeout (25s) — sending greeting anyway")
+
+        # Small stabilization pause so the audio I/O pipeline is fully wired
+        await asyncio.sleep(0.5)
         session.say("Hello! Let's get started.")
+        logger.info("[SESSION] Greeting sent — agent ready")
+
     except Exception as e:
         logger.error(f"[SESSION] ✗ Fatal error: {e}")
         raise
@@ -420,5 +495,5 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "download-files":
         silero.VAD.load()
         sys.exit(0)
-    
+
     cli.run_app(server)

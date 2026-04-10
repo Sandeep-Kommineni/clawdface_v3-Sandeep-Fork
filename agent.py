@@ -338,6 +338,51 @@ def get_vad() -> silero.VAD:
         _VAD_SINGLETON = silero.VAD.load()
     return _VAD_SINGLETON
 
+async def warmup_llm(llm: openai.LLM, session_key: str) -> None:
+    """
+    Send a lightweight warmup request to the LLM backend to trigger cold-start
+    initialization (model loading, GPU warmup, connection pool setup).
+    This runs in parallel with avatar readiness polling to hide latency.
+    """
+    try:
+        logger.info("[LLM] Sending warmup request to backend...")
+        # Access the underlying OpenAI client from the LLM instance
+        # The _client is the _openai_sdk.AsyncOpenAI we passed during LLM creation
+        client = getattr(llm, '_client', None)
+        if client is None:
+            logger.warning("[LLM] Could not access underlying client, skipping warmup")
+            return
+
+        # Send a minimal chat completion request to warm up the backend
+        await client.chat.completions.create(
+            model="openclaw",
+            messages=[{"role": "user", "content": "."}],
+            max_tokens=1,  # minimal response
+            stream=False,  # non-streaming for simplicity
+        )
+        logger.info("[LLM] Warmup complete - backend ready")
+    except Exception as e:
+        # Non-fatal: even if warmup fails, the real request will retry
+        logger.warning(f"[LLM] Warmup failed (non-fatal): {e}")
+
+async def warmup_tts(tts: elevenlabs.TTS) -> None:
+    """
+    Send a lightweight warmup request to ElevenLabs TTS to establish WebSocket
+    connection, auth, and any internal initialization before first real request.
+    """
+    try:
+        logger.info("[TTS] Sending warmup request to ElevenLabs...")
+        # Use the synthesize method with empty/silent text to warm up connection
+        # This establishes the WebSocket and auth without generating audible audio
+        stream = tts.synthesize("hi")  # Shortest possible text
+        # Consume the stream to trigger connection setup
+        async for _ in stream:
+            break  # We only need to trigger the connection
+        logger.info("[TTS] Warmup complete - ElevenLabs ready")
+    except Exception as e:
+        # Non-fatal: even if warmup fails, the real request will work
+        logger.warning(f"[TTS] Warmup failed (non-fatal): {e}")
+
 # num_idle_processes=1: keeps one pre-warmed Python worker process alive so
 # there's no cold-start delay when a user connects. Without it, every connection
 # shows "no warmed process available" and waits ~1-2s for process init.
@@ -402,12 +447,21 @@ async def my_agent(ctx: agents.JobContext):
         )
     )
 
+    # Create TTS instance separately so we can warm it up
+    tts_provider = elevenlabs.TTS(voice_id=voice_id, model="eleven_flash_v2_5")
+
+    # Start LLM and TTS warmup in parallel — triggers backend cold-start 
+    # (model loading, GPU warmup, connection pool setup) while we continue 
+    # with avatar setup. This hides the latency in the ~6-9s avatar poll.
+    warmup_llm_task = asyncio.create_task(warmup_llm(llm, key))
+    warmup_tts_task = asyncio.create_task(warmup_tts(tts_provider))
+
     vad_provider = get_vad()  # uses pre-warmed singleton, no disk I/O
     if connection_type in ("email_dispatch", "recall") or config.get("recallBotId"):
         recall_bot_id = config.get("recallBotId", "") or ""
         livekit_room_id = config.get("roomId") or ctx.room.name
         logger.info(f"[SESSION] Start: {connection_type} | Mode: RECALL | Bot: {recall_bot_id or 'none'}")
-        logger.info(f"[STT] Meeting mode \u2192 RecallAIDirectSTT | room_sid={livekit_room_id}")
+        logger.info(f"[STT] Meeting mode RecallAIDirectSTT | room_sid={livekit_room_id}")
         stt_provider = RecallAIDirectSTT(ctx=ctx, recall_bot_id=recall_bot_id, room_id=livekit_room_id)
     else:
         logger.info(f"[SESSION] Start: {connection_type} | Mode: STANDARD")
@@ -423,7 +477,7 @@ async def my_agent(ctx: agents.JobContext):
         stt=stt_provider,
         vad=vad_provider,
         llm=llm,
-        tts=elevenlabs.TTS(voice_id=voice_id, model="eleven_flash_v2_5"),
+        tts=tts_provider,
         conn_options=SessionConnectOptions(
             llm_conn_options=APIConnectOptions(
                 timeout=90.0,   # matches the OpenAI client read timeout
@@ -432,10 +486,25 @@ async def my_agent(ctx: agents.JobContext):
         )
     )
 
+    # Track first user message for thinking phrase (fills silence while LLM processes)
+    first_message_received = False
+
     @session.on("user_input_transcribed")
     def on_user_speech(ev: agents.UserInputTranscribedEvent):
+        nonlocal first_message_received
+        logger.info(f"[DEBUG] Transcription event: transcript='{ev.transcript}', is_final={ev.is_final}, first_message={first_message_received}")
         if ev.transcript and ev.is_final:
-            logger.info(f"[STT] \u2713 {ev.transcript}")
+            logger.info(f"[STT] {ev.transcript}")
+            if not first_message_received:
+                first_message_received = True
+                logger.info("[SESSION] First message received - playing thinking phrase")
+                try:
+                    # Play thinking phrase immediately with interruptions disabled
+                    # This ensures it plays before the LLM response starts
+                    session.say("Give me a few seconds, I'm waking up OpenClaw.", allow_interruptions=False)
+                    logger.info("[SESSION] Thinking phrase queued successfully")
+                except Exception as e:
+                    logger.error(f"[SESSION] Failed to play thinking phrase: {e}")
 
     @session.on("conversation_item_added")
     def on_item_added(ev: agents.ConversationItemAddedEvent):
@@ -479,6 +548,18 @@ async def my_agent(ctx: agents.JobContext):
 
         if not avatar_ready:
             logger.warning("[SESSION] Avatar readiness timeout (25s) — sending greeting anyway")
+
+        # Ensure LLM and TTS warmups completed (non-blocking if already done)
+        # This guarantees the backends are ready before first real user interaction
+        try:
+            await asyncio.wait_for(warmup_llm_task, timeout=2.0)
+        except asyncio.TimeoutError:
+            logger.warning("[LLM] Warmup still in progress, proceeding anyway")
+        
+        try:
+            await asyncio.wait_for(warmup_tts_task, timeout=3.0)
+        except asyncio.TimeoutError:
+            logger.warning("[TTS] Warmup still in progress, proceeding anyway")
 
         # Small stabilization pause so the audio I/O pipeline is fully wired
         await asyncio.sleep(0.5)

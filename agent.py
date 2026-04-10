@@ -7,7 +7,7 @@ import typing
 import logging
 from dotenv import load_dotenv
 from livekit import agents
-from livekit.agents import Agent, AgentServer, AgentSession, cli, metrics, APIConnectOptions
+from livekit.agents import Agent, AgentServer, AgentSession, cli, metrics, APIConnectOptions, StopResponse
 from livekit.agents.telemetry import set_tracer_provider
 from livekit.agents.voice import MetricsCollectedEvent
 from livekit.agents.voice.agent_session import SessionConnectOptions
@@ -295,22 +295,79 @@ def setup_langfuse(metadata: dict):
     tp.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
     set_tracer_provider(tp, metadata=metadata)
     return tp
- 
- 
-# ---------------------------------------------------------------------------
-# AGENT
-# ---------------------------------------------------------------------------
 class MyAgent(Agent):
-    def __init__(self) -> None:
+    def __init__(self, session=None) -> None:
         super().__init__(instructions=(
             "You are a helpful AI assistant. Keep responses to 2-4 short spoken sentences. "
             "Be conversational. Never use markdown, bullet points, or formatting."
         ))
+<<<<<<< Updated upstream
  
 server = AgentServer()
  
+=======
+        self._thinking_event = asyncio.Event()
+        self._thinking_handle = None
+        self._session = session
+        self._waiting_for_thinking = False
+        self._will_say_thinking = False  # Set immediately when timer starts
+
+    async def on_user_turn_completed(self, turn_ctx, new_message):
+        # If we're planning to say "let me think", wait for it
+        if self._will_say_thinking:
+            # Wait for thinking to actually start and complete
+            logger.info("[THINKING] User turn done, waiting for 'let me think' to complete...")
+            # Wait up to THINKING_DELAY + 2 seconds for thinking to start
+            for _ in range(30):  # 3 seconds max wait
+                if self._waiting_for_thinking and self._thinking_handle:
+                    break
+                await asyncio.sleep(0.1)
+            
+            # Now wait for it to finish if it started
+            if self._thinking_handle and not self._thinking_handle.done():
+                logger.info("[THINKING] Waiting for 'let me think' speech to finish...")
+                try:
+                    await self._thinking_handle
+                    logger.info("[THINKING] 'let me think' finished, now generating real response")
+                except:
+                    pass
+            
+            # Reset flags
+            self._will_say_thinking = False
+            self._waiting_for_thinking = False
+            self._thinking_handle = None
+            
+            # Remove "let me think" from chat context so LLM doesn't see it
+            # Find and remove the last assistant message that contains "let me think"
+            for i in range(len(self.chat_ctx.items) - 1, -1, -1):
+                item = self.chat_ctx.items[i]
+                if (hasattr(item, 'role') and item.role == 'assistant' and 
+                    hasattr(item, 'content') and item.content == "let me think"):
+                    self.chat_ctx.items.pop(i)
+                    logger.info("[THINKING] Removed 'let me think' from chat context")
+                    break
+            
+            # Generate the real response
+            if self._session:
+                self._session.generate_reply()
+            raise StopResponse()
+        # If we didn't plan to say "let me think", proceed normally
+
+
+server = AgentServer()
+
+>>>>>>> Stashed changes
 @server.rtc_session(agent_name="clawdface")
 async def my_agent(ctx: agents.JobContext):
+    # Configure thinking message delay (in seconds)
+    # Change this value to adjust when "let me think" plays
+    # Examples: 1.0 = 1 sec, 1.5 = 1.5 sec, 2.0 = 2 sec
+    THINKING_DELAY = 3.0
+    
+    # Toggle "let me think" message on/off
+    # Set to True to enable, False to disable
+    ENABLE_LET_ME_THINK = True
+
     await ctx.connect()
  
     config, connection_type = {}, "unknown"
@@ -324,7 +381,7 @@ async def my_agent(ctx: agents.JobContext):
     logger.info(f"[METADATA] Job Metadata: {ctx.job.metadata[:300]}")
 
     if not config:
-        logger.error(f"[SESSION] \u2717 Failed to resolve config for room {ctx.room.name}")
+        logger.error(f"[SESSION] ✗ Failed to resolve config for room {ctx.room.name}")
         return
 
     url = config.get("openclawUrl", "").strip()
@@ -368,11 +425,19 @@ async def my_agent(ctx: agents.JobContext):
         recall_bot_id = config.get("recallBotId", "") or ""
         livekit_room_id = config.get("roomId") or ctx.room.name
         logger.info(f"[SESSION] Start: {connection_type} | Mode: RECALL | Bot: {recall_bot_id or 'none'}")
+<<<<<<< Updated upstream
         logger.info(f"[STT] Meeting mode \u2192 RecallAIDirectSTT | room_sid={livekit_room_id}")
+=======
+<<<<<<< Updated upstream
+        logger.info(f"[STT] Meeting mode RecallAIDirectSTT | room_sid={livekit_room_id}")
+=======
+        logger.info(f"[STT] Meeting mode → RecallAIDirectSTT | room_sid={livekit_room_id}")
+>>>>>>> Stashed changes
+>>>>>>> Stashed changes
         stt_provider = RecallAIDirectSTT(ctx=ctx, recall_bot_id=recall_bot_id, room_id=livekit_room_id)
     else:
         logger.info(f"[SESSION] Start: {connection_type} | Mode: STANDARD")
-        logger.info(f"[STT] Standard mode \u2192 Deepgram STTv2 (Flux)")
+        logger.info(f"[STT] Standard mode → Deepgram STTv2 (Flux)")
         stt_provider = deepgram.STTv2(
             model="flux-general-en",
             eager_eot_threshold=0.4,
@@ -384,20 +449,118 @@ async def my_agent(ctx: agents.JobContext):
         llm=llm,
         tts=elevenlabs.TTS(voice_id=voice_id, model="eleven_flash_v2_5"),
         conn_options=SessionConnectOptions(
+<<<<<<< Updated upstream
             llm_conn_options=APIConnectOptions(timeout=300.0, max_retry=0)
+=======
+<<<<<<< Updated upstream
+            llm_conn_options=APIConnectOptions(
+                timeout=90.0,   # matches the OpenAI client read timeout
+                max_retry=1     # one retry on session-level LLM connection errors
+            )
+>>>>>>> Stashed changes
         )
     )
 
     @session.on("user_input_transcribed")
     def on_user_speech(ev: agents.UserInputTranscribedEvent):
         if ev.transcript and ev.is_final:
+<<<<<<< Updated upstream
             logger.info(f"[STT] \u2713 {ev.transcript}")
+=======
+            logger.info(f"[STT] {ev.transcript}")
+            if not first_message_received:
+                first_message_received = True
+                logger.info("[SESSION] First message received - playing thinking phrase")
+                try:
+                    # Play thinking phrase immediately with interruptions disabled
+                    # This ensures it plays before the LLM response starts
+                    session.say("Give me a few seconds, I'm waking up OpenClaw.", allow_interruptions=False)
+                    logger.info("[SESSION] Thinking phrase queued successfully")
+                except Exception as e:
+                    logger.error(f"[SESSION] Failed to play thinking phrase: {e}")
+=======
+            llm_conn_options=APIConnectOptions(timeout=300.0, max_retry=0)
+        ),
+        preemptive_generation=False  # Disable to let "let me think" finish first
+    )
+>>>>>>> Stashed changes
 
-    @session.on("conversation_item_added")
-    def on_item_added(ev: agents.ConversationItemAddedEvent):
-        if getattr(ev.item, "role", None) == "assistant":
-            content = getattr(ev.item, "content", None)
-            if content: logger.info(f"[TTS] Avatar: {content}")
+    # Track thinking message timer and agent speaking state
+    _thinking_task = None
+    _agent_speaking = False
+    _said_thinking = False
+
+    async def _send_thinking():
+        nonlocal _said_thinking
+        if not ENABLE_LET_ME_THINK:
+            return
+        logger.info(f"[THINKING] Timer started, waiting {THINKING_DELAY}s...")
+        await asyncio.sleep(THINKING_DELAY)
+        logger.info(f"[THINKING] Timer done, _agent_speaking={_agent_speaking}")
+        # Only say "let me think" if agent hasn't started speaking yet and we're in thinking state
+        if not _agent_speaking:
+            logger.info("[THINKING] Saying 'let me think'...")
+            _said_thinking = True
+            # Store handle so agent can wait for it
+            agent = session._agent
+            if agent and isinstance(agent, MyAgent):
+                agent._waiting_for_thinking = True  # Now actually saying it
+                agent._thinking_handle = await session.say("let me think")
+            else:
+                await session.say("let me think")
+        else:
+            logger.info("[THINKING] Agent already speaking, skipping")
+            # Reset the will_say flag since we're not saying it
+            agent = session._agent
+            if agent and isinstance(agent, MyAgent):
+                agent._will_say_thinking = False
+
+    @session.on("user_input_transcribed")
+    def on_user_speech(ev: agents.UserInputTranscribedEvent):
+        nonlocal _thinking_task, _agent_speaking, _said_thinking
+        if ev.transcript and ev.is_final:
+            logger.info(f"[STT] ✓ {ev.transcript}")
+            # Reset flags for new turn
+            _agent_speaking = False
+            _said_thinking = False
+            # Only start thinking timer if feature is enabled
+            if ENABLE_LET_ME_THINK:
+                # Set flag indicating we intend to say "let me think" (timer started)
+                agent = session._agent
+                if agent and isinstance(agent, MyAgent):
+                    agent._will_say_thinking = True
+                # Cancel any existing thinking task
+                if _thinking_task and not _thinking_task.done():
+                    _thinking_task.cancel()
+                    logger.info("[THINKING] Cancelled previous timer")
+                # Start timer for "let me think" (uses THINKING_DELAY)
+                logger.info(f"[THINKING] Starting {THINKING_DELAY}s timer...")
+                _thinking_task = asyncio.create_task(_send_thinking())
+>>>>>>> Stashed changes
+
+    @session.on("agent_state_changed")
+    def on_state_change(ev: agents.AgentStateChangedEvent):
+        nonlocal _thinking_task, _agent_speaking, _said_thinking
+        logger.info(f"[STATE] {ev.old_state} -> {ev.new_state}")
+        # Track when agent starts/stops speaking
+        if ev.new_state == "speaking":
+            _agent_speaking = True
+            # Check if agent is currently saying "let me think"
+            agent = session._agent
+            saying_thinking = False
+            if agent and isinstance(agent, MyAgent) and agent._thinking_handle:
+                saying_thinking = not agent._thinking_handle.done()
+            # Only cancel timer if we're not currently saying "let me think"
+            # (real response is starting, so cancel pending timer)
+            if not saying_thinking and _thinking_task and not _thinking_task.done():
+                logger.info("[THINKING] Agent started speaking (real response), cancelling timer")
+                _thinking_task.cancel()
+                _thinking_task = None
+            elif saying_thinking:
+                logger.info("[THINKING] Agent speaking 'let me think', not cancelling")
+        elif ev.old_state == "speaking":
+            _agent_speaking = False
+            logger.info("[THINKING] Agent stopped speaking")
 
     if connection_type in ("email_dispatch", "recall") or config.get("recallBotId"):
         room_opts = RoomOptions(close_on_disconnect=False)
@@ -408,7 +571,54 @@ async def my_agent(ctx: agents.JobContext):
     try:
         trugen_avatar = trugen.AvatarSession(avatar_id=avatar_id)
         await trugen_avatar.start(session, room=ctx.room)
+<<<<<<< Updated upstream
         await session.start(MyAgent(), room=ctx.room, room_options=room_opts)
+<<<<<<< Updated upstream
+=======
+
+        # ── Avatar-Gated Greeting ────────────────────────────────────────────────
+        # IMPORTANT: session.say() must NOT be called until the trugen-avatar
+        # participant has published its audio/video tracks. Calling it before
+        # the avatar is ready causes TTS audio to be sent into an uninitialized
+        # pipeline — the "playback_finished" acknowledgement never arrives and
+        # ALL user responses are silently blocked for 60 seconds.
+        #
+        # We poll until the avatar publishes tracks (typically 6-9 seconds), then
+        # send the greeting. The frontend stays on the "loading" screen the whole
+        # time, so users never see a confusing silent period.
+        # ────────────────────────────────────────────────────────────────────────
+        avatar_ready = False
+        for _attempt in range(50):          # poll up to 25 seconds (50 × 0.5s)
+            for p in ctx.room.remote_participants.values():
+                if p.identity == "trugen-avatar" and p.track_publications:
+                    avatar_ready = True
+                    break
+            if avatar_ready:
+                logger.info(f"[SESSION] Avatar ready after {_attempt * 0.5:.1f}s — sending greeting")
+                break
+            await asyncio.sleep(0.5)
+
+        if not avatar_ready:
+            logger.warning("[SESSION] Avatar readiness timeout (25s) — sending greeting anyway")
+
+        # Ensure LLM and TTS warmups completed (non-blocking if already done)
+        # This guarantees the backends are ready before first real user interaction
+        try:
+            await asyncio.wait_for(warmup_llm_task, timeout=2.0)
+        except asyncio.TimeoutError:
+            logger.warning("[LLM] Warmup still in progress, proceeding anyway")
+        
+        try:
+            await asyncio.wait_for(warmup_tts_task, timeout=3.0)
+        except asyncio.TimeoutError:
+            logger.warning("[TTS] Warmup still in progress, proceeding anyway")
+
+        # Small stabilization pause so the audio I/O pipeline is fully wired
+        await asyncio.sleep(0.5)
+=======
+        await session.start(MyAgent(session=session), room=ctx.room, room_options=room_opts)
+>>>>>>> Stashed changes
+>>>>>>> Stashed changes
         session.say("Hello! Let's get started.")
     except Exception as e:
         logger.error(f"[SESSION] ✗ Fatal error: {e}")
